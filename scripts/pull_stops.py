@@ -237,6 +237,7 @@ LEFT JOIN customer_map cm ON dn.name = cm.name
 
 TABLE_STOP_TIMES = "cal-itp-data-infra.mart_gtfs.dim_stop_times"
 TABLE_TRIPS = "cal-itp-data-infra.mart_gtfs.dim_trips"
+TABLE_ROUTES = "cal-itp-data-infra.mart_gtfs.dim_routes"
 
 # per-stop {route_id|direction_id} sets, keyed on (base64_url, stop_id), for
 # direction-aware grouping: two nearby stops serving the same route in opposite
@@ -345,6 +346,34 @@ def _rail_only(route_types: str) -> bool:
     return bool(types) and types <= RAIL_ROUTE_TYPES
 
 
+def sql_route_types_for_unserved(active: pd.DataFrame) -> str:
+    """Get route_types for stops missing them, via dim_routes joined on feed+stop_times.
+    
+    For unserved stops with no route_types (extract-only records), join through
+    stop_times to find which routes serve that stop, then get route_type from dim_routes.
+    Uses the same active feed versions as the directions query.
+    """
+    if active.empty:
+        return None
+    days = sorted({ts.strftime("%Y-%m-%d") for ts in active["_feed_valid_from"]})
+    day_list = ", ".join(f"TIMESTAMP '{d}'" for d in days)
+    key_list = ", ".join(f"'{k}'" for k in sorted(set(active["feed_key"])))
+    return f"""
+SELECT
+  st.base64_url,
+  st.stop_id,
+  ARRAY_AGG(DISTINCT r.route_type IGNORE NULLS) AS route_type_array
+FROM `{TABLE_STOP_TIMES}` st
+JOIN `{TABLE_ROUTES}` r
+  ON st.feed_key = r.feed_key AND st.route_id = r.route_id
+WHERE TIMESTAMP_TRUNC(st._feed_valid_from, DAY) IN ({day_list})
+  AND TIMESTAMP_TRUNC(r._feed_valid_from, DAY) IN ({day_list})
+  AND st.feed_key IN ({key_list})
+  AND r.feed_key IN ({key_list})
+GROUP BY 1, 2
+"""
+
+
 def pull_raw(outdir: Path) -> Path:
     """Run both BigQuery pulls and save the combined result as parquet."""
     client = _client()
@@ -377,6 +406,37 @@ def pull_raw(outdir: Path) -> Path:
         df = df.merge(directions, on=["base64_url", "stop_id"], how="left")
         print(f"  {len(directions):,} (feed, stop) direction records; "
               f"{df['route_dirs'].notna().sum():,}/{len(df):,} raw rows matched")
+        
+        # For extract-only stops with missing route_types, fill in via routes they serve.
+        # This catches rail-only platforms that have no served trips in the rollup month.
+        missing_routes_query = sql_route_types_for_unserved(active)
+        if missing_routes_query:
+            print(f"Querying BigQuery: dim_stop_times JOIN dim_routes "
+                  f"(route_types for unserved stops, {len(active):,} cohort feed versions)...")
+            route_types_unserved = client.query(missing_routes_query).to_dataframe()
+            # Build a lookup key (base64_url, stop_id) for unserved stops missing route_types
+            df["_missing_route_key"] = list(zip(df["base64_url"], df["stop_id"]))
+            route_types_unserved["_missing_route_key"] = list(
+                zip(route_types_unserved["base64_url"], route_types_unserved["stop_id"])
+            )
+            # Only update rows where route_type_array is currently empty/null and
+            # the stop has routes in the unserved query result
+            has_routes = set(route_types_unserved["_missing_route_key"])
+            df["_missing_route_match"] = df["_missing_route_key"].isin(has_routes)
+            df["_has_route_types"] = df["route_type_array"].notna() & (
+                df["route_type_array"].map(lambda x: bool(x) if isinstance(x, list) else False)
+            )
+            needs_fill = df["_missing_route_match"] & ~df["_has_route_types"]
+            if needs_fill.any():
+                fill_routes = dict(
+                    zip(route_types_unserved["_missing_route_key"],
+                        route_types_unserved["route_type_array"])
+                )
+                df.loc[needs_fill, "route_type_array"] = df.loc[needs_fill, "_missing_route_key"].map(
+                    fill_routes
+                )
+                print(f"  Filled route_type_array for {needs_fill.sum():,} unserved stops")
+            df = df.drop(columns=["_missing_route_key", "_missing_route_match", "_has_route_types"])
     # plain datetime: the BigQuery client's 'dbdate' extension dtype doesn't
     # survive a parquet round-trip without db_dtypes imported at read time
     df["month_first_day"] = pd.to_datetime(df["month_first_day"])
@@ -434,7 +494,10 @@ def process(raw_path: Path, outdir: Path) -> None:
     extra = latest.drop_duplicates(subset=["feed_name", "stop_id"]).copy()
     have = set(zip(stops["feed_name"], stops["stop_id"]))
     extra = extra[[k not in have for k in zip(extra["feed_name"], extra["stop_id"])]]
-    extra["route_types"] = ""
+    # For extra stops, preserve any filled route_type_array; convert to route_types string
+    extra["route_types"] = extra["route_type_array"].apply(
+        lambda x: _union_route_types(pd.Series([x])) if isinstance(x, list) and x else ""
+    )
     extra["route_ids"] = ""
     extra["served_in_month"] = False
     n_served = len(stops)
