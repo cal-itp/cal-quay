@@ -118,8 +118,7 @@ it before the guidance is final.
 
 **One ID per entity.** The statewide ID is for stops (`location_type = 0`), where riders
 board. Stations (`location_type = 1`) do not use this field. If a statewide station
-identifier is needed, it will have a separate field. This follows MobilityData's review and
-preserves GTFS relational integrity.
+identifier is needed, it will have a separate field.
 
 ---
 
